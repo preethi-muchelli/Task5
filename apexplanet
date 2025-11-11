@@ -1,0 +1,244 @@
+<?php
+session_start();
+header('Content-Type: text/html; charset=utf-8');
+
+/* ======================== CONFIG ========================= */
+$db_host = "localhost";
+$db_user = "root"; // change for 000webhost
+$db_pass = "";
+$db_name = "capstone_db";
+$smtp = [
+  'host' => 'smtp.gmail.com',
+  'username' => 'youremail@gmail.com',
+  'password' => 'your_app_password',
+  'port' => 587,
+  'from_email' => 'youremail@gmail.com',
+  'from_name' => 'Capstone Portal'
+];
+
+/* ======================== DB CONNECT ========================= */
+try {
+  $pdo = new PDO("mysql:host=$db_host;dbname=$db_name;charset=utf8mb4", $db_user, $db_pass, [
+    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC
+  ]);
+} catch (Exception $e) {
+  die("DB Error: ".$e->getMessage());
+}
+
+/* ======================== AUTO CREATE TABLES ========================= */
+$pdo->exec("
+CREATE TABLE IF NOT EXISTS users (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  name VARCHAR(100),
+  email VARCHAR(150) UNIQUE,
+  is_admin TINYINT(1) DEFAULT 0,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS otps (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  email VARCHAR(150),
+  otp_code VARCHAR(10),
+  expires_at DATETIME,
+  used TINYINT(1) DEFAULT 0,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS courses (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  title VARCHAR(255),
+  description TEXT,
+  price DECIMAL(10,2) DEFAULT 0,
+  seats INT DEFAULT 999,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS enrollments (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT,
+  course_id INT,
+  enrolled_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS jobs (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  title VARCHAR(255),
+  company VARCHAR(255),
+  location VARCHAR(255),
+  description TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS applications (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT,
+  job_id INT,
+  resume_link VARCHAR(255),
+  applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+");
+
+/* ======================== HANDLE AJAX ACTIONS ========================= */
+$action = $_GET['action'] ?? '';
+
+if ($action == 'send_otp') {
+  $email = $_POST['email'] ?? '';
+  if (!filter_var($email, FILTER_VALIDATE_EMAIL)) { echo "Invalid email"; exit; }
+  $otp = rand(100000, 999999);
+  $exp = date("Y-m-d H:i:s", time()+600);
+  $pdo->prepare("INSERT INTO otps (email, otp_code, expires_at) VALUES (?, ?, ?)")->execute([$email,$otp,$exp]);
+  // send mail
+  require_once(_DIR_."/vendor/autoload.php");
+  $mail = new PHPMailer\PHPMailer\PHPMailer(true);
+  try {
+    $mail->isSMTP();
+    $mail->Host = $smtp['host'];
+    $mail->SMTPAuth = true;
+    $mail->Username = $smtp['username'];
+    $mail->Password = $smtp['password'];
+    $mail->SMTPSecure = 'tls';
+    $mail->Port = $smtp['port'];
+    $mail->setFrom($smtp['from_email'], $smtp['from_name']);
+    $mail->addAddress($email);
+    $mail->Subject = "Your OTP for Capstone";
+    $mail->Body = "Your OTP is <b>$otp</b>. It expires in 10 minutes.";
+    $mail->isHTML(true);
+    $mail->send();
+    echo "OTP sent to $email";
+  } catch(Exception $e){ echo "Mail error: ".$e->getMessage(); }
+  exit;
+}
+
+if ($action == 'verify_otp') {
+  $email = $_POST['email'] ?? '';
+  $otp = $_POST['otp'] ?? '';
+  $stmt = $pdo->prepare("SELECT * FROM otps WHERE email=? AND otp_code=? AND used=0 AND expires_at>=NOW() ORDER BY id DESC LIMIT 1");
+  $stmt->execute([$email,$otp]);
+  $row = $stmt->fetch();
+  if (!$row) { echo "Invalid/Expired OTP"; exit; }
+  $pdo->prepare("UPDATE otps SET used=1 WHERE id=?")->execute([$row['id']]);
+  $user = $pdo->prepare("SELECT * FROM users WHERE email=?");
+  $user->execute([$email]);
+  $u = $user->fetch();
+  if (!$u) {
+    $pdo->prepare("INSERT INTO users (name,email) VALUES (?,?)")->execute([$email,$email]);
+    $_SESSION['uid'] = $pdo->lastInsertId();
+  } else $_SESSION['uid'] = $u['id'];
+  $_SESSION['email'] = $email;
+  echo "ok";
+  exit;
+}
+
+if ($action == 'add_course') {
+  $pdo->prepare("INSERT INTO courses (title,description,price) VALUES (?,?,?)")
+      ->execute([$_POST['title'],$_POST['desc'],$_POST['price']]);
+  echo "Course added";
+  exit;
+}
+
+if ($action == 'search_course') {
+  $q = "%".($_GET['q'] ?? '')."%";
+  $stmt = $pdo->prepare("SELECT * FROM courses WHERE title LIKE ? OR description LIKE ?");
+  $stmt->execute([$q,$q]);
+  foreach($stmt as $c){
+    echo "<div class='card'><b>{$c['title']}</b><br>{$c['description']}<br><button onclick='enroll({$c['id']})'>Enroll</button></div>";
+  }
+  exit;
+}
+
+if ($action == 'enroll') {
+  if (!isset($_SESSION['uid'])) { echo "Login first"; exit; }
+  $pdo->prepare("INSERT INTO enrollments (user_id,course_id) VALUES (?,?)")->execute([$_SESSION['uid'],$_POST['cid']]);
+  echo "Enrolled successfully";
+  exit;
+}
+
+if ($action == 'chart') {
+  $data = $pdo->query("SELECT c.title,COUNT(e.id) AS cnt FROM courses c LEFT JOIN enrollments e ON c.id=e.course_id GROUP BY c.id")->fetchAll();
+  echo json_encode($data);
+  exit;
+}
+
+/* ======================== FRONTEND ========================= */
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Capstone Portal</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<style>
+body{font-family:Arial;margin:0;background:#f5f5f5;}
+header{background:#005bbb;color:#fff;padding:10px;}
+.container{max-width:800px;margin:20px auto;background:#fff;padding:20px;border-radius:10px;}
+input,button{padding:10px;margin:5px;width:100%;}
+.card{border:1px solid #ddd;padding:10px;margin:10px 0;border-radius:6px;}
+</style>
+</head>
+<body>
+<header><h2 style="text-align:center;">🎓 Capstone Portal</h2></header>
+<div class="container">
+<?php if(!isset($_SESSION['uid'])): ?>
+  <h3>Login / Register with OTP</h3>
+  <input type="email" id="email" placeholder="Enter your email">
+  <button onclick="sendOtp()">Send OTP</button>
+  <div id="otpArea" style="display:none;">
+    <input id="otp" placeholder="Enter OTP">
+    <button onclick="verifyOtp()">Verify</button>
+  </div>
+  <div id="msg"></div>
+  <script>
+  async function sendOtp(){
+    let email=document.getElementById('email').value;
+    let fd=new FormData(); fd.append('email',email);
+    let r=await fetch('?action=send_otp',{method:'POST',body:fd}); 
+    let t=await r.text();
+    document.getElementById('msg').innerText=t;
+    document.getElementById('otpArea').style.display='block';
+  }
+  async function verifyOtp(){
+    let fd=new FormData();
+    fd.append('email',document.getElementById('email').value);
+    fd.append('otp',document.getElementById('otp').value);
+    let r=await fetch('?action=verify_otp',{method:'POST',body:fd});
+    let t=await r.text();
+    if(t.trim()=="ok") location.reload(); else document.getElementById('msg').innerText=t;
+  }
+  </script>
+<?php else: ?>
+  <p>Welcome <b><?=$_SESSION['email']?></b> | <a href="?logout=1">Logout</a></p>
+  <hr>
+  <h3>Courses</h3>
+  <input id="search" placeholder="Search courses...">
+  <div id="results"></div>
+  <script>
+  async function loadCourses(q=''){ 
+    let r=await fetch('?action=search_course&q='+encodeURIComponent(q)); 
+    document.getElementById('results').innerHTML=await r.text(); 
+  }
+  document.getElementById('search').oninput=(e)=>loadCourses(e.target.value);
+  loadCourses();
+  async function enroll(id){
+    let fd=new FormData(); fd.append('cid',id);
+    let r=await fetch('?action=enroll',{method:'POST',body:fd}); alert(await r.text());
+  }
+  </script>
+  <hr>
+  <h3>Admin Dashboard (Enrollments per Course)</h3>
+  <canvas id="chart" width="400" height="200"></canvas>
+  <script>
+  async function drawChart(){
+    let r=await fetch('?action=chart');
+    let data=await r.json();
+    new Chart(document.getElementById('chart'),{
+      type:'bar',
+      data:{labels:data.map(d=>d.title),datasets:[{label:'Enrollments',data:data.map(d=>d.cnt)}]}
+    });
+  }
+  drawChart();
+  </script>
+<?php endif; ?>
+</div>
+</body>
+</html>
+
+<?php
+/* ======================== LOGOUT ========================= */
+if (isset($_GET['logout'])) { session_destroy(); header("Location: index.php"); exit; }
+?>
